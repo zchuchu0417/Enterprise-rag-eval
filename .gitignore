@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+
+# 向量缓存：体积大、可重建，且可能隐含语料内容
+cache/
+code/cache/
+
+# 密钥与本地配置
+.env
+.env.*
+*.local
+
+# IDE
+.idea/
+.vscode/
+*.swp
+
+# 系统
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# 日志
+*.log
