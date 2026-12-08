@@ -1,0 +1,42 @@
+name: enterprise-rag-eval
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: rag-pg
+    restart: unless-stopped
+    environment:
+      POSTGRES_PASSWORD: ${RAG_PG_PASSWORD:-ragpass}
+      POSTGRES_DB: rag
+    ports:
+      - "${RAG_PG_PORT:-5433}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+
+  elasticsearch:
+    image: elasticsearch:8.13.4
+    container_name: rag-es
+    restart: unless-stopped
+    environment:
+      discovery.type: single-node
+      xpack.security.enabled: "false"
+      ES_JAVA_OPTS: -Xms1g -Xmx1g
+    ports:
+      - "${RAG_ES_PORT:-9200}:9200"
+    volumes:
+      - esdata:/usr/share/elasticsearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:9200/_cluster/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 12
+      start_period: 60s
+
+volumes:
+  pgdata:
+  esdata:

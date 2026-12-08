@@ -17,6 +17,7 @@ from pathlib import Path
 from config import (
     API_BASE,
     EMBED_BATCH_SIZE,
+    EMBED_DIM,
     EMBED_MODEL,
     RERANK_MODEL,
     get_api_key,
@@ -52,7 +53,10 @@ def _post(path: str, payload: dict, timeout: int = 120, retries: int = 4) -> dic
 # 缓存
 # ---------------------------------------------------------------------------
 def _cache_key(text: str) -> str:
-    return hashlib.sha1(text.encode("utf-8")).hexdigest()
+    """key 里必须带模型和维度，否则换模型后会静默复用旧向量。"""
+    return hashlib.sha1(
+        f"{EMBED_MODEL}|{EMBED_DIM}|{text}".encode("utf-8")
+    ).hexdigest()
 
 
 def load_cache() -> dict[str, list[float]]:

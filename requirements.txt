@@ -1,0 +1,8 @@
+# 本地开发依赖。刻意保持最小：
+#   · psycopg[binary] 连 PostgreSQL + pgvector
+#   · numpy 目前 metrics/检索路径未强依赖，预留给上下文层向量化计算
+# Elasticsearch 走 REST 直连，不装 elasticsearch 客户端。
+#   原因：9.x 客户端的 compatible-with=9 头会让 8.13 服务端返回 400。
+# HTTP 用标准库 urllib，减少依赖面与迁移成本。
+psycopg[binary]>=3.2,<4
+numpy>=2.0

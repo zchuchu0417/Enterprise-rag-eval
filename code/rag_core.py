@@ -22,7 +22,7 @@ from typing import Sequence
 from config import EMBED_DIM
 from search_store import EsBm25Store
 from sf_client import embed_query, embed_texts, rerank
-from vector_store import PgVectorStore
+from vector_store import PgVectorStore, compute_fingerprint
 
 # ---------------------------------------------------------------------------
 # Query 改写
@@ -103,14 +103,20 @@ class HybridRetriever:
     # 建索引
     # ------------------------------------------------------------------
     def build_index(self, force: bool = False) -> None:
+        fingerprint = compute_fingerprint(self.docs)
         expected = len(self.docs)
+
         if not force:
             try:
                 vec_count = self.vector_store.count()
                 bm_count = self.bm25_store.count()
-                if vec_count == expected and bm_count == expected:
-                    print(f"  索引已存在（pgvector {vec_count} 条 / ES {bm_count} 条），跳过重建")
+                stored_fp = self.vector_store.get_fingerprint()
+                if vec_count == expected and bm_count == expected and stored_fp == fingerprint:
+                    print(f"  索引已存在且指纹一致（pgvector {vec_count} 条 / ES {bm_count} 条），跳过重建")
                     return
+                if stored_fp and stored_fp != fingerprint:
+                    print("  [索引指纹不一致] 语料/模型/索引名已变化，强制重建")
+                    force = True
             except Exception:
                 pass  # 表或索引不存在，继续走重建
 
@@ -124,6 +130,7 @@ class HybridRetriever:
         self.vector_store.reset()
         self.vector_store.upsert(ids, texts, vectors)
         self.vector_store.build_index()
+        self.vector_store.set_fingerprint(fingerprint)
 
         print("  3/4 写入 Elasticsearch")
         self.bm25_store.wait_until_ready()
@@ -140,10 +147,13 @@ class HybridRetriever:
 
         q_vec = embed_query(q)
         vector_hits = self.vector_store.search(q_vec, top_k=self.recall_k)
+        # 同分时按 id 排序，保证重跑评测名次一致（否则 MRR 会抖动）
+        vector_hits = sorted(vector_hits, key=lambda x: (-x[1], x[0]))
         vector_ids = [doc_id for doc_id, _ in vector_hits]
 
         if self.use_bm25:
             bm25_hits = self.bm25_store.search(q, top_k=self.recall_k)
+            bm25_hits = sorted(bm25_hits, key=lambda x: (-x[1], x[0]))
             bm25_ids = [doc_id for doc_id, _ in bm25_hits]
             candidates = [doc_id for doc_id, _ in rrf_fuse([vector_ids, bm25_ids], top_k=self.recall_k)]
         else:
@@ -151,9 +161,13 @@ class HybridRetriever:
 
         if self.use_rerank and candidates:
             documents = [self.docs[c] for c in candidates]
-            ranked = rerank(q, documents, top_n=top_k)
-            return [candidates[idx] for idx, _ in ranked]
-
+            try:
+                ranked = rerank(q, documents, top_n=top_k)
+                if ranked:
+                    return [candidates[idx] for idx, _ in ranked]
+            except Exception as exc:
+                # 重排失败必须降级到融合顺序，不能中断评测
+                print(f"  [rerank] 调用失败，降级为 RRF 顺序：{type(exc).__name__}")
         return candidates[:top_k]
 
 

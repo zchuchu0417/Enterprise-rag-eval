@@ -138,6 +138,38 @@ def print_summary_table(results: dict[str, dict[str, float]]) -> None:
         print(f"   {_pad(name, 24)} {bar} {m['Recall@1']:.3f}")
 
 
+def validate_eval_set(eval_set) -> bool:
+    """评测集静态校验：gold 必须存在、必须是非空列表、qid 必须唯一。
+
+    这些问题不会抛异常，只会让指标悄悄变成 0 —— 比崩溃更难发现。
+    """
+    errors: list[str] = []
+    seen_qids: set[str] = set()
+    for item in eval_set:
+        qid, query, gold = item[0], item[1], item[2]
+        if qid in seen_qids:
+            errors.append(f"{qid}: qid 重复")
+        seen_qids.add(qid)
+        if not isinstance(gold, (list, tuple)):
+            errors.append(f"{qid}: gold 必须是列表，当前是 {type(gold).__name__}（会按字符拆开，永远不命中）")
+            continue
+        if not gold:
+            errors.append(f"{qid}: gold 为空")
+            continue
+        for g in gold:
+            if g not in DOCS:
+                hint = ""
+                if isinstance(g, str) and len(g) == 2 and g.startswith("D"):
+                    hint = "（文档 id 是两位数，应该是 D0X 格式）"
+                errors.append(f"{qid}: gold={g} 在语料中不存在{hint}")
+    if errors:
+        print("  [评测集校验失败]")
+        for e in errors:
+            print(f"    - {e}")
+        return False
+    return True
+
+
 def main() -> None:
     compare = "--compare" in sys.argv
     rebuild = "--rebuild" in sys.argv
@@ -152,6 +184,10 @@ def main() -> None:
             all_ids = [item[0] for item in (HARD_EVAL_SET if hard else EVAL_SET)]
             print(f"没有找到 {qid_filter}。当前可用 id：{', '.join(all_ids)}")
             return
+
+    if not validate_eval_set(eval_set):
+        print("请先修正上述问题再跑评测。")
+        sys.exit(2)
 
     print("=" * 84)
     print(" 真实链路配置")
