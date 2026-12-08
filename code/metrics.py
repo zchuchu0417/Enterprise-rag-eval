@@ -40,16 +40,15 @@ def recall_at_k(retrieved: Sequence[DocId], gold: Iterable[DocId], k: int = 5) -
 # 2. Precision@K —— 用来发现「召回一大堆垃圾」
 # ----------------------------------------------------------------------------
 def precision_at_k(retrieved: Sequence[DocId], gold: Iterable[DocId], k: int = 5) -> float:
-    """精确率：前 K 个结果里有多少是相关的。
+    """精确率：Precision@K = 前 K 个结果中的相关条数 / K。
 
-    分母用实际返回条数 min(len(retrieved), k)，避免「检索器只返回 2 条」
-    却被算成满分，掩盖了召回不足的问题。
+    分母固定为 K。检索器不足 K 条时，缺失位置按不相关处理；
+    否则只返回 2 条且都相关就会得到 1.0，掩盖结果数量不足的问题。
     """
-    top_k = list(retrieved[:k])
-    if not top_k:
-        return 0.0
+    if k <= 0:
+        raise ValueError("k 必须大于 0")
     gold_set = set(gold)
-    return sum(1 for d in top_k if d in gold_set) / len(top_k)
+    return sum(1 for d in retrieved[:k] if d in gold_set) / k
 
 
 # ----------------------------------------------------------------------------
@@ -150,6 +149,8 @@ if __name__ == "__main__":
     assert recall_at_k(retrieved, gold, 2) == 0.5      # 只命中 d1
     assert recall_at_k(retrieved, gold, 4) == 1.0      # d1、d2 都命中
     assert precision_at_k(retrieved, gold, 4) == 0.5
+    assert precision_at_k(["d1", "d2"], gold, 5) == 0.4  # 不足 K 条不能算满分
+    assert precision_at_k([], gold, 5) == 0.0
     assert hit_rate_at_k(retrieved, gold, 2) == 1.0
     assert mrr_at_k(retrieved, gold, 10) == 0.5        # d1 在第 2 名
     assert 0.0 < ndcg_at_k(retrieved, gold, 4) < 1.0

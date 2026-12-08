@@ -25,9 +25,9 @@ from pathlib import Path
 from config import EMBED_DIM, EMBED_MODEL, ES_INDEX, RERANK_MODEL
 from data import DOCS, EVAL_SET
 from data_hard import HARD_EVAL_SET
-from metrics import evaluate_runs, first_hit_rank
+from evaluator import EvalRow, EvaluationReport, SearchFn, evaluate_search
 from rag_core import HybridRetriever
-from sf_client import usage_snapshot
+from sf_client import format_usage_summary
 
 TOP_K = 10
 RESULTS_DIR = Path(__file__).resolve().parent / "results"
@@ -41,41 +41,44 @@ def _pad(text: str, width: int) -> str:
     return text + " " * max(0, width - _width(text))
 
 
-def run_one(name: str, retriever: HybridRetriever, eval_set, verbose: bool = False):
-    runs = []
-    rows = []
-    total = len(eval_set)
+def run_one(
+    name: str,
+    search: SearchFn,
+    eval_set,
+    verbose: bool = False,
+) -> EvaluationReport:
+    """执行一次评测；只依赖 search 函数，不关心它背后是哪种检索器。"""
     start = time.time()
 
-    for idx, (qid, query, gold) in enumerate(eval_set, start=1):
-        retrieved = retriever.search(query, top_k=TOP_K)
-        rank = first_hit_rank(retrieved, gold)
-        runs.append((retrieved, gold))
-        rows.append(
-            {
-                "qid": qid,
-                "query": query,
-                "gold": ",".join(gold),
-                "rank": rank if rank is not None else 999,
-                "top3": ",".join(retrieved[:3]),
-            }
-        )
+    def show_progress(idx: int, total: int, row: EvalRow) -> None:
         if verbose:
-            rank_text = f"rank={rank}" if rank else "未命中"
-            marker = "" if rank == 1 else ("  <-- 需关注" if (rank is None or rank > 3) else "")
-            print(f"  {qid}  {_pad(query, 34)} gold={','.join(gold):<4} {rank_text}{marker}")
+            rank_text = f"rank={row.rank}" if row.rank is not None else "未命中"
+            needs_attention = row.rank is None or row.rank > 3
+            marker = "  <-- 需关注" if needs_attention else ""
+            print(
+                f"  {row.qid}  {_pad(row.query, 34)} "
+                f"gold={','.join(row.gold):<4} {rank_text}{marker}"
+            )
         elif idx % 6 == 0 or idx == total:
             print(f"    进度 {idx}/{total}  ({time.time() - start:.0f}s)")
 
-    metrics = evaluate_runs(runs, k_list=(1, 3, 5, 10))
-    hit = sum(1 for r, g in runs if set(r[:TOP_K]) & set(g))
-    print(f"\n  [{name}] 命中率 {hit}/{len(runs)}，指标：")
+    report = evaluate_search(
+        search,
+        eval_set,
+        top_k=TOP_K,
+        k_list=(1, 3, 5, 10),
+        on_result=show_progress,
+    )
+    print(f"\n  [{name}] 命中率 {report.hit_count}/{report.total}，指标：")
     for key in ("Recall@1", "Recall@3", "Recall@5", "MRR@10", "nDCG@10"):
-        print(f"    {_pad(key, 10)} {metrics[key]:.4f}")
-    return metrics, rows
+        print(f"    {_pad(key, 10)} {report.metrics[key]:.4f}")
+    return report
 
 
-def export_csv(all_rows: dict[str, list[dict]], filename: str = "eval_detail.csv") -> Path:
+def export_csv(
+    all_rows: dict[str, tuple[EvalRow, ...]],
+    filename: str = "eval_detail.csv",
+) -> Path:
     RESULTS_DIR.mkdir(exist_ok=True)
     path = RESULTS_DIR / filename
     with path.open("w", newline="", encoding="utf-8-sig") as f:
@@ -84,7 +87,14 @@ def export_csv(all_rows: dict[str, list[dict]], filename: str = "eval_detail.csv
         for name, rows in all_rows.items():
             for row in rows:
                 writer.writerow(
-                    [name, row["qid"], row["query"], row["gold"], row["rank"], row["top3"]]
+                    [
+                        name,
+                        row.qid,
+                        row.query,
+                        ",".join(row.gold),
+                        row.rank_for_csv,
+                        ",".join(row.top3),
+                    ]
                 )
     return path
 
@@ -206,7 +216,7 @@ def main() -> None:
         print("\n" + "=" * 84)
         print(" 基线评测：纯向量召回（bge-m3 + pgvector）")
         print("=" * 84)
-        run_one("基线", base, eval_set, verbose=True)
+        run_one("基线", base.search, eval_set, verbose=True)
         print("\n看上面标了「需关注」的行：命中了但排在 4 名以后，或 10 条里都没找到。")
         print("下一步：python run_eval.py --compare")
         return
@@ -222,17 +232,20 @@ def main() -> None:
     print(" 逐条评测")
     print("=" * 84)
 
-    results: dict[str, dict[str, float]] = {}
-    all_rows: dict[str, list[dict]] = {}
+    reports: dict[str, EvaluationReport] = {}
     for name, kwargs in configs:
         retriever = base if name.startswith("A") else HybridRetriever(DOCS, **kwargs)
         print(f"\n  ── {name} ──")
-        metrics, rows = run_one(name, retriever, eval_set, verbose=False)
-        results[name] = metrics
-        all_rows[name] = rows
+        reports[name] = run_one(name, retriever.search, eval_set, verbose=False)
 
-    base_ranks = {r["qid"]: r["rank"] for r in all_rows[configs[0][0]]}
-    final_ranks = {r["qid"]: r["rank"] for r in all_rows[configs[-1][0]]}
+    base_ranks = {
+        row.qid: row.rank_for_csv
+        for row in reports[configs[0][0]].rows
+    }
+    final_ranks = {
+        row.qid: row.rank_for_csv
+        for row in reports[configs[-1][0]].rows
+    }
 
     print("\n" + "=" * 84)
     print(" 逐条名次（A 基线 vs D 全量优化）")
@@ -244,15 +257,14 @@ def main() -> None:
         flag = "  ★" if b != f else ""
         print(f"  {qid}  {_pad(query, 34)} 基线 {b_text:<5} -> 优化 {f_text:<5}{flag}")
 
-    print_summary_table(results)
-    path = export_csv(all_rows, "eval_detail_hard.csv" if hard else "eval_detail.csv")
+    print_summary_table({name: report.metrics for name, report in reports.items()})
+    path = export_csv(
+        {name: report.rows for name, report in reports.items()},
+        "eval_detail_hard.csv" if hard else "eval_detail.csv",
+    )
     print(f"\n明细已导出：{path}")
 
-    usage = usage_snapshot()
-    print(
-        f"\n[API 用量] 调用 {usage['calls']} 次，"
-        f"prompt_tokens {usage['prompt_tokens']}，total_tokens {usage['total_tokens']}"
-    )
+    print(f"\n[API 用量] {format_usage_summary()}")
     print("（query 向量有磁盘缓存，重复跑评测不会重复计费）")
     print(
         f"\n提醒：当前评测集 {len(eval_set)} 条，规模偏小；"

@@ -110,6 +110,8 @@ RAG 效果差，团队最常见的反应是"换个更大的模型"或"再调调 
 | MRR@K | 1 ÷ 第一个 gold 的名次 | 0.5 | 排得**靠不靠前** |
 | nDCG@K | DCG ÷ IDCG | ≈ 0.63 | 排序质量（行业标准） |
 
+**Precision@K 的分母固定为 K**：返回不足 K 条时，缺失位置按不相关处理。否则只返回 2 条且都相关会被算成 P@5 = 1.0，掩盖结果数量不足；标准口径应为 2/5 = 0.4。
+
 **三个必须同时报：Recall@1、Recall@5、MRR@10。**
 
 原因：单 gold 时 `Recall@K ≡ HitRate@K`，而 R@5 在成熟系统上很容易 0.95+。这个数字只说明"捞到了"，不说明"能直接用"——Top-5 里第 1 名和第 5 名，对生成质量的影响完全不同。
@@ -638,8 +640,8 @@ JUDGE_PROMPT = """你是 RAG 答案的评测员。
 | ES 客户端版本不兼容 | 400 `media_type_header_exception` | 改 REST 直连，掌握 DSL 而非 SDK |
 | 中文被切成单字 | Q21 从第 1 掉到第 3 | 装 IK 插件，`ik_max_word` |
 | 模型打满评测集 | 消融无区分度 | 补难例集，而不是换模型 |
-| 索引与语料不一致 | 改了文档但指标没变 | 加 `--rebuild`，启动时校验条数 |
-| Query 向量重复计费 | 每次评测都调 API | 按 sha1 落盘缓存 |
+| 索引与语料不一致 | 改了文档但指标没变 | 内容哈希 + 模型/维度/索引名指纹，变化时自动重建；`--rebuild` 可强制执行 |
+| Query 向量重复计费 | 每次评测都调 API | 按「模型 + 维度 + 文本」的 sha1 落盘缓存 |
 
 ---
 
@@ -655,9 +657,9 @@ JUDGE_PROMPT = """你是 RAG 答案的评测员。
 | 生成层评测 | 未实现 | LLM judge + 人工校准 |
 | 高可用 | 单容器单节点 | ES ≥3 节点 + 副本，PG 主从 |
 | Embedding 服务 | 直连 API | 独立服务 + 限流 + 熔断 + 批量 |
-| 编排 | 手工 `docker run` | docker-compose / K8s |
-| 监控 | 用量打印 | QPS / P99 / 分层指标 / 成本，接 Prometheus |
-| 评测 | 手动脚本 | CI 门禁 + 定时全量回归 |
+| 编排 | 本地 docker-compose（配置已校验，未接管既有手工容器） | K8s / 托管服务 + 声明式部署 |
+| 监控 | 调用量、缓存、输入字符与已有 usage 打印 | QPS / P99 / 分层指标 / 真实账单成本，接 Prometheus |
+| 评测 | 独立评测器 + 单元测试 + 手动全量脚本 | CI 门禁 + 定时全量回归 |
 | 评测集 | 37 条合成数据 | 200 条真实日志，四层管理 |
 
 ### 9.2 建议的 SLO
@@ -797,19 +799,24 @@ nDCG@3 = 0.6309              ← 相当于 63 分
 ## 附录：代码结构
 
 ```
-code/
-├── config.py        连接串、模型名，Key 只从环境变量读
-├── http_util.py     标准库 HTTP 客户端（指数退避重试）
-├── sf_client.py     embedding / rerank + 磁盘缓存 + 用量统计
-├── vector_store.py  pgvector：建表 / upsert / HNSW / 余弦检索
-├── search_store.py  Elasticsearch：mapping / bulk / match（REST 直连）
-├── rag_core.py      RRF 融合 / query 改写 / HybridRetriever / 切块
-├── metrics.py       5 个指标 + 批量宏平均
-├── data.py          29 篇语料 + 25 条基础评测集
-├── data_hard.py     12 条难例（多 gold / 强干扰 / 抽象口语）
-├── run_eval.py      入口：建索引 → 检索 → 指标 → 消融表 → CSV
-├── results/         逐条明细 CSV
-└── cache/           embedding 缓存（已 gitignore）
+.
+├── docker-compose.yml 本地 pgvector + Elasticsearch 编排（含健康检查）
+├── requirements.txt   最小 Python 依赖
+└── code/
+    ├── config.py        连接串、模型名，Key 只从环境变量读
+    ├── http_util.py     标准库 HTTP 客户端（指数退避重试）
+    ├── sf_client.py     embedding / rerank + 缓存 + 可解释的用量统计
+    ├── vector_store.py  pgvector：建表 / upsert / HNSW / 余弦检索 / 索引指纹
+    ├── search_store.py  Elasticsearch：mapping / bulk / match（REST 直连）
+    ├── rag_core.py      RRF 融合 / query 改写 / HybridRetriever / 切块
+    ├── evaluator.py     只依赖 search 函数约定，与具体检索组件解耦
+    ├── metrics.py       5 个指标 + 批量宏平均（P@K 分母固定为 K）
+    ├── data.py          29 篇语料 + 25 条基础评测集
+    ├── data_hard.py     12 条难例（多 gold / 强干扰 / 抽象口语）
+    ├── run_eval.py      CLI：组件组装 → 展示 → 消融表 → CSV
+    ├── tests/           指标、评测器、用量统计的离线单元测试
+    ├── results/         逐条明细 CSV
+    └── cache/           embedding 缓存（已 gitignore）
 ```
 
 > 当前仓库实现的是**检索层**的完整评测链路。上下文层与生成层的评测代码在本文中给出方案与骨架（8.2 节），尚未落地——这是诚实的现状说明，也是下一步的工作。

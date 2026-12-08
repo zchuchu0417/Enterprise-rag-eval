@@ -95,14 +95,15 @@ cd "D:\豆包资料\RAG召回评测3天速成\code"
 $env:PYTHONIOENCODING = "utf-8"
 $env:SILICONFLOW_API_KEY = [Environment]::GetEnvironmentVariable('SILICONFLOW_API_KEY','User')
 
-python run_eval.py                   # 基础集 24 条：建索引 + 跑基线
+python run_eval.py                   # 基础集 25 条：建索引 + 跑基线
 python run_eval.py --compare         # 基础集：A/B/C/D 消融 + 导出 CSV
 python run_eval.py --hard --compare  # 难例集 12 条：多 gold + 强干扰
 python run_eval.py --rebuild         # 强制重建索引（改了语料时用）
 ```
 
-第一次跑会调用 embedding API 建索引（29 篇文档，2 个批次）；之后自动复用，
-日志里会显示「索引已存在，跳过重建」。
+第一次跑会调用 embedding API 建索引（29 篇文档，2 个批次）；之后自动复用。
+语料内容、模型、维度或索引名变化时，指纹校验会触发重建；一致时日志显示
+「索引已存在且指纹一致，跳过重建」。
 
 ---
 
@@ -112,15 +113,17 @@ python run_eval.py --rebuild         # 强制重建索引（改了语料时用�
 code/
 ├── config.py        连接串、模型名、Key 读取
 ├── http_util.py     标准库 HTTP 客户端（带重试）
-├── sf_client.py     SiliconFlow embedding / rerank + 磁盘缓存
+├── sf_client.py     embedding / rerank + 缓存 + 可解释的用量统计
 ├── vector_store.py  pgvector 封装（建表、写入、HNSW、余弦检索）
 ├── search_store.py  Elasticsearch 封装（mapping、bulk、match 检索）
 ├── rag_core.py      RRF 融合、query 改写、HybridRetriever 编排
-├── data.py          基础评测集（24 条）
+├── evaluator.py     只依赖 search 函数约定的独立评测器
+├── data.py          29 篇语料 + 25 条基础评测集
 ├── data_hard.py     难例评测集（12 条）
-├── metrics.py       指标（与教材一致，未改动）
-├── run_eval.py      评测入口
-├── cache/           embedding 缓存（可删，删了会重新计费）
+├── metrics.py       指标（P@K 分母固定为 K）
+├── run_eval.py      命令行入口：组件组装、展示与导出
+├── tests/           无数据库、无 API 的单元测试
+├── cache/           embedding 缓存（命中时不发起请求）
 └── results/         逐条明细 CSV
 ```
 
@@ -128,13 +131,13 @@ code/
 
 ## 6. 实测结果
 
-### 基础集（24 条，合成数据）
+### 基础集（25 条，合成数据）
 
 | 方案 | R@1 | R@5 | MRR@10 | 结论 |
 |---|---|---|---|---|
 | A. 纯向量（bge-m3） | **1.000** | 1.000 | 1.000 | 基准 |
-| B. +BM25 混合 | 0.958 | 1.000 | 0.972 | **变差 -4.2pt** |
-| C. +bge-reranker | 0.958 | 1.000 | 0.979 | 无变化 |
+| B. +BM25 混合 | 0.960 | 1.000 | 0.973 | **变差 -4.0pt** |
+| C. +bge-reranker | 0.960 | 1.000 | 0.980 | 无变化 |
 | D. +query 改写 | **1.000** | 1.000 | 1.000 | 追平基线 |
 
 ### 难例集（12 条，含 3 条多 gold）
@@ -156,11 +159,11 @@ R@1 的数学上限就是 `(9 + 3×0.5) / 12 = 0.875`。**多 gold 的评测要�
 
 这说明两件事：
 - 玩具版的「弱向量」严重低估了真实 embedding 的语义能力；
-- **你的合成评测集太简单了**。24 条短文档、query 和文档同源，真实模型闭着眼都能中。
+- **你的合成评测集太简单了**。25 条合成 query 与 29 篇文档同源，真实模型很容易全部命中。
 
 真实项目的评测集必须来自真实日志，否则你会得到一个「离线满分、线上崩盘」的系统。
 
-### 结论 2：加 BM25 反而掉 4.2 个点
+### 结论 2：加 BM25 反而掉 4.0 个点
 
 具体是 Q21「货架上的东西怎么摆有要求吗」：纯向量排第 1，混合后掉到第 3。
 
@@ -170,7 +173,7 @@ R@1 的数学上限就是 `(9 + 3×0.5) / 12 = 0.875`。**多 gold 的评测要�
 
 ### 结论 3：rerank 没能在已排序正确的数据上产生增益
 
-C 组（+reranker）和 B 组一样是 0.958，没有把 Q21 救回来。
+C 组（+reranker）和 B 组一样是 0.960，没有把 Q21 救回来。
 
 符合预期：rerank 只能「在候选池里重新排序」，它救不了「候选池里根本没有正确项」的问题；而当候选池已经正确、只是排序被 BM25 带偏时，reranker 的判断也受限于它自己的信号强度。
 
@@ -182,7 +185,7 @@ C 组（+reranker）和 B 组一样是 0.958，没有把 Q21 救回来。
 
 | 教材里的概念 | 在代码里的位置 |
 |---|---|
-| `Recall@K` / `MRR` / `nDCG` | `metrics.py`，一行没改 |
+| `Recall@K` / `MRR` / `nDCG` | `metrics.py`；`Precision@K` 分母固定为 K |
 | gold 标注口径 | `data.py` / `data_hard.py` 的第三列 |
 | 失败四分类 | `results/*.csv` 的「首个命中名次」列 |
 | RRF 融合 | `rag_core.rrf_fuse` |
@@ -201,7 +204,7 @@ C 组（+reranker）和 B 组一样是 0.958，没有把 Q21 救回来。
 3. **批量 rerank**：当前逐条调用，生产可一次传 50 条候选
 4. **超时与降级**：embedding 超时要有兜底（返回空 + 告警），不能阻塞主链路
 5. **评测进 CI**：每次改检索逻辑跑全量，R@1 掉超 1pt 拦住合并
-6. **成本监控**：`sf_client.usage_snapshot()` 已经统计 token，接上计费就能看单次评测成本
+6. **成本监控**：`sf_client.usage_snapshot()` 统计成功调用、缓存命中、输入字符和响应中真实存在的 token usage；缺失 usage 时不做估算，生产成本以服务商账单为准并接 Prometheus
 
 ---
 
